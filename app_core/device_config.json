@@ -1,0 +1,7 @@
+{
+  "lamp_warmup_seconds": 900,
+  "enable_auto_run_when_stable": false,
+  "enable_manual_lamp_controls": false,
+  "bypass_lamp_ready_check_for_debug": true,
+  "meter_user_id": "USER1"
+}

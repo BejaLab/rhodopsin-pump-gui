@@ -1,0 +1,4 @@
+matplotlib
+pyserial
+pyusb
+libusb-package
