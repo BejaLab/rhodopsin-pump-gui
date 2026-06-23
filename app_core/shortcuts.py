@@ -106,7 +106,7 @@ def install_windows_shortcuts(
     arguments = "-m app_core"
     
     # 1. Resolve path to your icon file (assuming it's sitting inside app_core/)
-    icon_file = Path(__file__).parent / "assets" / "app_logo.ico"
+    icon_file = Path(__file__).parent / "assets" / "logo.ico"
     
     # Fallback to the executable icon if your custom icon file is missing
     icon_path = icon_file if icon_file.exists() else executable

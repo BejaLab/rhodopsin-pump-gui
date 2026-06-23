@@ -6,6 +6,7 @@ from typing import Optional
 
 FLOAT_RE = re.compile(r"[-+]?(?:\d*\.\d+|\d+)")
 ER_RE = re.compile(r"^ER,\s*([123])(?:,|$)")
+LAMP_INTENSITY_RE = re.compile(r"^LI\s+(\d{1,3})$")
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,62 @@ def parse_lamp_state(line: str, prefix: str, on_token: str, off_token: str) -> b
     if suffix == off_token.upper():
         return False
     raise RuntimeError(f"Unexpected lamp state value in response: {line!r}")
+
+
+def parse_lamp_intensity(line: str) -> int:
+    token = line.strip().upper()
+    match = LAMP_INTENSITY_RE.match(token)
+    if not match:
+        raise RuntimeError(f"Unexpected lamp intensity response: {line!r}")
+    intensity = int(match.group(1))
+    if intensity < 5 or intensity > 100:
+        raise RuntimeError(f"Lamp intensity out of range in response: {line!r}")
+    return intensity
+
+
+def parse_fd70_ph_calibration_history(line: str) -> dict[str, str]:
+    token = line.strip()
+    code = parse_fd70_error_code(token)
+    if code is not None:
+        raise RuntimeError(f"FD-70 request failed with ER,{code}.")
+    fields = [part.strip() for part in token.split(",")]
+    if not fields or fields[0] != "RPC":
+        raise RuntimeError(f"Unexpected FD-70 calibration history response: {line!r}")
+
+    def _field(index: int) -> str:
+        return fields[index] if index < len(fields) else ""
+
+    year = _field(8)
+    month = _field(9)
+    day = _field(10)
+    hour = _field(11)
+    minute = _field(12)
+    second = _field(13)
+    timestamp = ""
+    if all([year, month, day, hour, minute, second]):
+        timestamp = f"{year}-{month}-{day}T{hour}:{minute}:{second}"
+
+    payload = {
+        "operator_name": _field(1),
+        "channel": _field(2),
+        "calibration_points": _field(3),
+        "calibration_result_code": _field(4),
+        "temperature_setting_code": _field(5),
+        "asymmetry_potential_mv": _field(6),
+        "pre_use_inspection_code": _field(7),
+        "calibration_year": year,
+        "calibration_month": month,
+        "calibration_day": day,
+        "calibration_hour": hour,
+        "calibration_minute": minute,
+        "calibration_second": second,
+        "calibration_timestamp": timestamp,
+    }
+    trailing = fields[14:]
+    payload["trailing_field_count"] = str(len(trailing))
+    for index, value in enumerate(trailing, start=1):
+        payload[f"trailing_field_{index}"] = value
+    return payload
 
 
 def normalize_state(value: str) -> str:

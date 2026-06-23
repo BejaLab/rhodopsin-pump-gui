@@ -5,7 +5,14 @@ from datetime import datetime
 from typing import Optional
 
 from .models import Sample
-from .parsing import parse_fd70_ack, parse_fd70_rmd, parse_lamp_ack, parse_lamp_state
+from .parsing import (
+    parse_fd70_ack,
+    parse_fd70_ph_calibration_history,
+    parse_fd70_rmd,
+    parse_lamp_ack,
+    parse_lamp_intensity,
+    parse_lamp_state,
+)
 from .serial_io import SerialEndpoint
 
 
@@ -134,3 +141,26 @@ class DeviceController:
             on_token="ON",
             off_token="OFF",
         )
+
+    def read_light_intensity(self) -> int:
+        self.shutter.write_line("LI?")
+        return parse_lamp_intensity(self.shutter.read_line())
+
+    def set_light_intensity(self, intensity: int) -> None:
+        if intensity < 5 or intensity > 100:
+            raise RuntimeError("Light intensity must be between 5 and 100.")
+        self.shutter.write_line(f"LI{intensity}")
+        parse_lamp_ack(self.shutter.read_line())
+
+    def ensure_light_intensity(self, target_intensity: int) -> int:
+        if target_intensity < 5 or target_intensity > 100:
+            raise RuntimeError("Light intensity must be between 5 and 100.")
+        current = self.read_light_intensity()
+        if current != target_intensity:
+            self.set_light_intensity(target_intensity)
+            return target_intensity
+        return current
+
+    def request_ph_calibration_history(self) -> dict[str, str]:
+        response = self._send_request("PC", str(self.meter_channel))
+        return parse_fd70_ph_calibration_history(response)
