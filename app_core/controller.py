@@ -48,6 +48,11 @@ class DeviceController:
             self._send_control("OL", "0")
         except Exception:
             pass
+        try:
+            self.shutter.write_line("L")
+            parse_lamp_ack(self.shutter.read_line())
+        except Exception:
+            pass
         self.meter.close()
         self.shutter.close()
 

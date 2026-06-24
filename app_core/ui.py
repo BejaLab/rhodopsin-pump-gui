@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, TextIO
@@ -30,8 +31,8 @@ class App(tk.Tk):
     _MAX_LIGHT_INTENSITY = 100
     _DEFAULT_LIGHT_INTENSITY = 40
     _DEFAULT_PLOT_WINDOW_S = 600
-    _DEFAULT_STABILITY_WINDOW_S = 30
-    _DEFAULT_STABILITY_TOLERANCE = 0.002
+    _DEFAULT_STABILITY_WINDOW_S = 60
+    _DEFAULT_STABILITY_TOLERANCE = 0.00001
     _PLOT_X_MARGIN_FRACTION = 0.05
     _Y_RANGE_PADDING_FRACTION = 0.10
     _PH_MIN_Y_RANGE = 0.2
@@ -79,6 +80,10 @@ class App(tk.Tk):
 
         self._communication_log_fh: Optional[TextIO] = None
         self._communication_log_path: Optional[Path] = None
+        self._visible_comm_lines: list[tuple[datetime, str]] = []
+        self._redraw_pending = False
+        self._force_next_redraw = False
+        self._last_plot_redraw_monotonic = 0.0
 
         self._build_ui()
         self._load_last_settings()
@@ -337,19 +342,36 @@ class App(tk.Tk):
         self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
         self._configure_plot()
 
-    def _append_communication_line(self, line: str) -> None:
+    def _append_communication_line(self, line: str, event_timestamp: datetime) -> None:
+        self._visible_comm_lines.append((event_timestamp, line))
+        self._prune_visible_communication_lines(event_timestamp)
+        self._refresh_communication_text_widget()
+
+    def _refresh_communication_text_widget(self) -> None:
+        visible_lines = [line for _, line in self._visible_comm_lines]
         self.comm_text.config(state=tk.NORMAL)
-        self.comm_text.insert(tk.END, line + "\n")
-        total_lines = int(self.comm_text.index("end-1c").split(".")[0])
-        if total_lines > self._COMM_LOG_MAX_LINES:
-            lines_to_trim = total_lines - self._COMM_LOG_TRIM_TO_LINES
-            if lines_to_trim > 0:
-                self.comm_text.delete("1.0", f"{lines_to_trim + 1}.0")
+        self.comm_text.delete("1.0", tk.END)
+        if visible_lines:
+            self.comm_text.insert(tk.END, "\n".join(visible_lines) + "\n")
         self.comm_text.see(tk.END)
         self.comm_text.config(state=tk.DISABLED)
 
+    def _prune_visible_communication_lines(self, reference_timestamp: datetime) -> bool:
+        window_s = self._get_plot_window_seconds()
+        cutoff = reference_timestamp - timedelta(seconds=window_s)
+        removed = False
+        while self._visible_comm_lines and self._visible_comm_lines[0][0] < cutoff:
+            self._visible_comm_lines.pop(0)
+            removed = True
+        return removed
+
     def _handle_communication_event(self, payload: dict[str, str]) -> None:
         timestamp = payload.get("timestamp", datetime.now().isoformat(timespec="seconds"))
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp)
+        except ValueError:
+            parsed_timestamp = datetime.now()
+            timestamp = parsed_timestamp.isoformat(timespec="seconds")
         role = payload.get("role", "serial")
         direction = payload.get("direction", "RX")
         message = payload.get("message", "")
@@ -361,7 +383,7 @@ class App(tk.Tk):
             "serial": "serial",
         }.get(role.strip().lower(), role)
         line = f"{timestamp} [{role_display} {direction}] {message}"
-        self._append_communication_line(line)
+        self._append_communication_line(line, parsed_timestamp)
         if self._communication_log_fh is not None:
             self._communication_log_fh.write(line + "\n")
             self._communication_log_fh.flush()
@@ -652,7 +674,19 @@ class App(tk.Tk):
     def _on_plot_window_changed(self, *_args: str) -> None:
         if not hasattr(self, "ax_ph") or not hasattr(self, "ax_temp"):
             return
+        self._prune_visible_communication_lines(datetime.now())
+        self._refresh_communication_text_widget()
         self._redraw_plot()
+        self._last_plot_redraw_monotonic = time.monotonic()
+
+    def _get_sampling_interval_seconds(self) -> int:
+        try:
+            sample_interval = int(self.interval_var.get())
+        except ValueError as exc:
+            raise ValueError("Sampling interval must be an integer number of seconds.") from exc
+        if sample_interval < self._MIN_SAMPLE_INTERVAL_S:
+            raise ValueError(f"Sampling interval must be at least {self._MIN_SAMPLE_INTERVAL_S} seconds.")
+        return sample_interval
 
     def _collect_settings_payload(self) -> dict[str, object]:
         window_s, tolerance = self._get_stability_parameters()
@@ -838,6 +872,13 @@ class App(tk.Tk):
         self.worker.join(timeout=timeout_s)
         return not self.worker.is_alive()
 
+    def _return_devices_to_local_mode(self) -> None:
+        if not self._is_connected:
+            return
+        controller = self._build_connected_controller()
+        controller.open()
+        controller.close()
+
     def disconnect_devices(self) -> None:
         if not self._is_connected:
             self.connect_status.set("Disconnected")
@@ -848,6 +889,13 @@ class App(tk.Tk):
         if not self._stop_active_acquisition():
             messagebox.showerror("Disconnect failed", "Could not stop active acquisition to disconnect safely.")
             return
+        try:
+            self._return_devices_to_local_mode()
+        except Exception as exc:
+            messagebox.showwarning(
+                "Disconnect warning",
+                f"Could not confirm return to local mode before disconnecting: {exc}",
+            )
         self.worker = None
         self.stop_event.clear()
         self._is_connected = False
@@ -930,9 +978,7 @@ class App(tk.Tk):
                     return
 
             schedule_blocks = self._build_fixed_schedule() if run_set_program else []
-            sample_interval = int(self.interval_var.get())
-            if sample_interval < self._MIN_SAMPLE_INTERVAL_S:
-                raise ValueError(f"Sampling interval must be at least {self._MIN_SAMPLE_INTERVAL_S} seconds.")
+            sample_interval = self._get_sampling_interval_seconds()
             desired_intensity = self._get_light_intensity_setting()
 
             project_dir = self._get_project_directory()
@@ -1021,7 +1067,6 @@ class App(tk.Tk):
         self._update_control_states()
 
     def _poll_queue(self) -> None:
-        redraw_needed = False
         try:
             for _ in range(self._MAX_QUEUE_EVENTS_PER_POLL):
                 kind, payload = self.queue.get_nowait()
@@ -1034,7 +1079,8 @@ class App(tk.Tk):
                     self.run_status.set("Running")
                     self._stopping_requested = False
                     self._update_control_states()
-                    redraw_needed = True
+                    self._redraw_pending = True
+                    self._force_next_redraw = True
                 elif kind == "sample":
                     self.samples.append(payload)
                     if self._active_run_set_program:
@@ -1054,7 +1100,7 @@ class App(tk.Tk):
                         self._update_control_states()
                     else:
                         self.run_status.set(f"Running — {len(self.samples)} sample(s)")
-                    redraw_needed = True
+                    self._redraw_pending = True
                 elif kind == "comm":
                     self._handle_communication_event(payload)
                 elif kind == "error":
@@ -1086,13 +1132,22 @@ class App(tk.Tk):
                     self._active_run_set_program = False
                     self.worker = None
                     self._update_control_states()
-                    redraw_needed = True
+                    self._redraw_pending = True
+                    self._force_next_redraw = True
                     if should_start_run:
                         self.after(100, lambda: self._start_acquisition(run_set_program=True, bypass_unstable_warning=True))
         except queue.Empty:
             pass
-        if redraw_needed:
-            self._redraw_plot()
+        if self._redraw_pending:
+            redraw_interval_s = self._get_sampling_interval_seconds()
+            now_mono = time.monotonic()
+            if self._force_next_redraw or (now_mono - self._last_plot_redraw_monotonic) >= redraw_interval_s:
+                self._redraw_plot()
+                self._last_plot_redraw_monotonic = now_mono
+                self._redraw_pending = False
+                self._force_next_redraw = False
+        if self._prune_visible_communication_lines(datetime.now()):
+            self._refresh_communication_text_widget()
         self._refresh_lamp_and_warmup_status()
         self.after(200, self._poll_queue)
 
@@ -1176,18 +1231,22 @@ class App(tk.Tk):
         self._configure_plot()
 
         if self.samples:
-            xs = [sample.timestamp for sample in self.samples]
-            ph_values = [sample.ph for sample in self.samples]
-            temp_values = [sample.temperature for sample in self.samples]
+            latest_sample = self.samples[-1]
+            latest_timestamp = latest_sample.timestamp
+            x_min, x_max = self._get_time_axis_limits(latest_timestamp)
+            visible_samples = [sample for sample in self.samples if sample.timestamp >= x_min]
+            if not visible_samples:
+                visible_samples = [latest_sample]
+            xs = [sample.timestamp for sample in visible_samples]
+            ph_values = [sample.ph for sample in visible_samples]
+            temp_values = [sample.temperature for sample in visible_samples]
             self.ax_ph.plot(xs, ph_values, color="tab:blue", label="pH")
             self.ax_temp.plot(xs, temp_values, color="tab:red", label="T°C")
-            latest_timestamp = xs[-1]
-            x_min, x_max = self._get_time_axis_limits(latest_timestamp)
             self.ax_ph.set_xlim(x_min, x_max)
 
             self.ax_ph.set_ylim(*self._compute_y_limits(ph_values, min_range=self._PH_MIN_Y_RANGE))
             self.ax_temp.set_ylim(*self._compute_y_limits(temp_values, min_range=self._TEMP_MIN_Y_RANGE))
-            self._draw_latest_value_overlays(self.samples[-1])
+            self._draw_latest_value_overlays(latest_sample)
 
         if self.run_start and self.schedule_blocks:
             cursor = self.run_start
@@ -1241,6 +1300,11 @@ class App(tk.Tk):
         except Exception:
             pass
         self._stop_active_acquisition()
+        if self._is_connected:
+            try:
+                self._return_devices_to_local_mode()
+            except Exception:
+                pass
         self._is_connected = False
         self._connected_meter_port = None
         self._connected_light_source_port = None
