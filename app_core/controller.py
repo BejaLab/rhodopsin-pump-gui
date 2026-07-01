@@ -20,7 +20,7 @@ class DeviceController:
     def __init__(
         self,
         meter: SerialEndpoint,
-        shutter: SerialEndpoint,
+        shutter: Optional[SerialEndpoint],
         shutter_open_cmd: str,
         shutter_close_cmd: str,
         meter_user_id: str = "GUI",
@@ -38,9 +38,14 @@ class DeviceController:
         self.allow_lamp_power_switching = allow_lamp_power_switching
         self.shutter_is_open = False
 
+    @property
+    def has_light_source(self) -> bool:
+        return self.shutter is not None
+
     def open(self) -> None:
         self.meter.open()
-        self.shutter.open()
+        if self.shutter is not None:
+            self.shutter.open()
         self._enter_meter_online_mode()
 
     def close(self) -> None:
@@ -48,13 +53,15 @@ class DeviceController:
             self._send_control("OL", "0")
         except Exception:
             pass
-        try:
-            self.shutter.write_line("L")
-            parse_lamp_ack(self.shutter.read_line())
-        except Exception:
-            pass
+        if self.shutter is not None:
+            try:
+                self.shutter.write_line("L")
+                parse_lamp_ack(self.shutter.read_line())
+            except Exception:
+                pass
         self.meter.close()
-        self.shutter.close()
+        if self.shutter is not None:
+            self.shutter.close()
 
     def validate(self) -> None:
         meter_sample = self.read_sample()
@@ -109,6 +116,11 @@ class DeviceController:
     def set_light(self, on: bool) -> None:
         if on == self.shutter_is_open:
             return
+        if self.shutter is None:
+            if on:
+                raise RuntimeError("No light source is connected.")
+            self.shutter_is_open = False
+            return
         if on:
             if not self.shutter_open_cmd:
                 raise RuntimeError("Missing shutter open command.")
@@ -122,6 +134,8 @@ class DeviceController:
         self.shutter_is_open = on
 
     def read_shutter_state(self) -> bool:
+        if self.shutter is None:
+            raise RuntimeError("No light source is connected.")
         self.shutter.write_line("S?")
         state = parse_lamp_state(
             self.shutter.read_line(),
@@ -133,12 +147,16 @@ class DeviceController:
         return state
 
     def set_lamp_power(self, on: bool) -> None:
+        if self.shutter is None:
+            raise RuntimeError("No light source is connected.")
         if not self.allow_lamp_power_switching:
             raise RuntimeError("Lamp power switching is disabled by configuration.")
         self.shutter.write_line("PW1" if on else "PW0")
         parse_lamp_ack(self.shutter.read_line())
 
     def read_lamp_power(self) -> bool:
+        if self.shutter is None:
+            raise RuntimeError("No light source is connected.")
         self.shutter.write_line("PW?")
         return parse_lamp_state(
             self.shutter.read_line(),
@@ -148,16 +166,22 @@ class DeviceController:
         )
 
     def read_light_intensity(self) -> int:
+        if self.shutter is None:
+            raise RuntimeError("No light source is connected.")
         self.shutter.write_line("LI?")
         return parse_lamp_intensity(self.shutter.read_line())
 
     def set_light_intensity(self, intensity: int) -> None:
+        if self.shutter is None:
+            raise RuntimeError("No light source is connected.")
         if intensity < 5 or intensity > 100:
             raise RuntimeError("Light intensity must be between 5 and 100.")
         self.shutter.write_line(f"LI{intensity}")
         parse_lamp_ack(self.shutter.read_line())
 
     def ensure_light_intensity(self, target_intensity: int) -> int:
+        if self.shutter is None:
+            raise RuntimeError("No light source is connected.")
         if target_intensity < 5 or target_intensity > 100:
             raise RuntimeError("Light intensity must be between 5 and 100.")
         current = self.read_light_intensity()

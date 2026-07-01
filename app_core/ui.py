@@ -11,6 +11,17 @@ from typing import Optional, TextIO
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+try:
+    import cv2
+except ImportError:  # optional dependency for camera preview
+    cv2 = None
+
+try:
+    from PIL import Image, ImageTk
+except ImportError:  # optional dependency for camera preview rendering
+    Image = None
+    ImageTk = None
+
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.dates import AutoDateLocator, DateFormatter
 from matplotlib.figure import Figure
@@ -43,6 +54,9 @@ class App(tk.Tk):
     _CONTROLS_PANEL_WIDTH = 480
     _CONTROLS_PANEL_HEIGHT = 420
     _LAST_SETTINGS_PATH = Path.home() / ".rhodopsin_pump_gui_last_settings.json"
+    _CAMERA_REFRESH_MS = 100
+    _CAMERA_DEFAULT_WIDTH = 420
+    _CAMERA_DEFAULT_HEIGHT = 320
 
     def __init__(self):
         super().__init__()
@@ -77,6 +91,11 @@ class App(tk.Tk):
         self._connected_meter_port: Optional[str] = None
         self._connected_light_source_port: Optional[str] = None
         self._pre_run_output_plan: Optional[dict[str, object]] = None
+        self._camera_capture = None
+        self._camera_photo: Optional[tk.PhotoImage] = None
+        self._camera_running = False
+        self._camera_preview_host: Optional[ttk.Frame] = None
+        self._camera_aspect_ratio: Optional[float] = None
 
         self._communication_log_fh: Optional[TextIO] = None
         self._communication_log_path: Optional[Path] = None
@@ -88,6 +107,7 @@ class App(tk.Tk):
         self._build_ui()
         self._load_last_settings()
         self._set_detected_port_status()
+        self._start_camera_preview()
         self._update_control_states()
         self._refresh_stability_status()
 
@@ -106,6 +126,7 @@ class App(tk.Tk):
         top_row = ttk.Frame(main_layout)
         top_row.grid(row=0, column=0, sticky="ew")
         top_row.columnconfigure(1, weight=1)
+        top_row.columnconfigure(2, weight=1)
 
         controls = ttk.Frame(
             top_row,
@@ -122,6 +143,22 @@ class App(tk.Tk):
         comm_panel.rowconfigure(1, weight=1)
         comm_panel.grid(row=0, column=1, sticky="nsew")
         self.comm_panel = comm_panel
+
+        camera_panel = ttk.Frame(top_row, padding=10)
+        camera_panel.columnconfigure(0, weight=1)
+        camera_panel.rowconfigure(1, weight=1)
+        camera_panel.grid(row=0, column=2, sticky="nsew")
+        ttk.Label(camera_panel, text="USB camera").grid(row=0, column=0, sticky="w")
+        camera_preview_host = ttk.Frame(camera_panel)
+        camera_preview_host.columnconfigure(0, weight=1)
+        camera_preview_host.rowconfigure(0, weight=1)
+        camera_preview_host.grid(row=1, column=0, sticky="ns", pady=(8, 4))
+        camera_preview_host.grid_propagate(False)
+        self._camera_preview_host = camera_preview_host
+        self.camera_preview = ttk.Label(camera_preview_host, text="Camera preview unavailable", anchor="center")
+        self.camera_preview.grid(row=0, column=0, sticky="nsew")
+        self.camera_status = tk.StringVar(value="Camera: initializing")
+        ttk.Label(camera_panel, textvariable=self.camera_status).grid(row=2, column=0, sticky="w")
 
         plot_frame = ttk.Frame(main_layout, padding=10)
         plot_frame.rowconfigure(0, weight=1)
@@ -410,22 +447,25 @@ class App(tk.Tk):
         self._communication_log_path = path
 
     def _set_detected_port_status(self) -> None:
-        try:
-            self._detect_device_ports()
+        meter_port = find_meter_port()
+        light_source_port = find_lamp_port()
+        if meter_port and light_source_port:
             self.connect_status.set("Detected pH meter and light source.")
-        except Exception:
+        elif meter_port:
+            self.connect_status.set("Detected pH meter (light source not detected).")
+        elif light_source_port:
+            self.connect_status.set("Detected light source only (pH meter not detected).")
+        else:
             self.connect_status.set("No valid pH meter/light source endpoints detected.")
 
-    def _detect_device_ports(self) -> tuple[str, str]:
-        light_source_port = find_lamp_port()
-        if light_source_port is None:
-            raise RuntimeError("Could not identify light source serial endpoint (Prolific + S? probe failed).")
+    def _detect_device_ports(self) -> tuple[str, Optional[str]]:
         meter_port = find_meter_port()
         if meter_port is None:
             raise RuntimeError("Could not identify pH meter WinUSB endpoint (VID=0x11FB PID=0x100B).")
+        light_source_port = find_lamp_port()
         return meter_port, light_source_port
 
-    def _build_controller(self, meter_port: str, light_source_port: str) -> DeviceController:
+    def _build_controller(self, meter_port: str, light_source_port: Optional[str]) -> DeviceController:
         meter_endpoint = (
             UsbMeterEndpoint(
                 target=METER_USB_TARGET,
@@ -441,23 +481,30 @@ class App(tk.Tk):
                 traffic_callback=self._emit_communication_event,
             )
         )
-        return DeviceController(
-            meter=meter_endpoint,
-            shutter=SerialEndpoint(
+        light_source_endpoint = (
+            SerialEndpoint(
                 light_source_port,
                 self._SHUTTER_BAUD,
                 role="light source",
                 traffic_callback=self._emit_communication_event,
-            ),
+            )
+            if light_source_port
+            else None
+        )
+        return DeviceController(
+            meter=meter_endpoint,
+            shutter=light_source_endpoint,
             shutter_open_cmd=self._SHUTTER_OPEN_CMD,
             shutter_close_cmd=self._SHUTTER_CLOSE_CMD,
             meter_user_id=self.app_config.meter_user_id,
             allow_lamp_power_switching=self.app_config.enable_manual_lamp_controls,
         )
 
-    def _build_connected_controller(self) -> DeviceController:
-        if not self._is_connected or not self._connected_meter_port or not self._connected_light_source_port:
+    def _build_connected_controller(self, require_light_source: bool = False) -> DeviceController:
+        if not self._is_connected or not self._connected_meter_port:
             raise RuntimeError("Devices are not connected.")
+        if require_light_source and not self._connected_light_source_port:
+            raise RuntimeError("Light source is not connected.")
         return self._build_controller(self._connected_meter_port, self._connected_light_source_port)
 
     def _lamp_warmup_remaining_seconds(self) -> int:
@@ -472,6 +519,8 @@ class App(tk.Tk):
         return f"{minutes:02d}:{seconds:02d}"
 
     def _build_warmup_status(self) -> str:
+        if self._is_connected and not self._connected_light_source_port:
+            return "Warm-up: unavailable"
         if not self._lamp_is_on:
             return "Warm-up: inactive"
         remaining = self._lamp_warmup_remaining_seconds()
@@ -480,13 +529,15 @@ class App(tk.Tk):
         return "Warm-up: ready"
 
     def _build_lamp_status(self) -> str:
+        if self._is_connected and not self._connected_light_source_port:
+            return "Lamp: unavailable | Warm-up: unavailable"
         return f"Lamp: {'ON' if self._lamp_is_on else 'OFF'} | {self._build_warmup_status()}"
 
     def _refresh_lamp_and_warmup_status(self) -> None:
         self.lamp_status.set(self._build_lamp_status())
 
     def _set_lamp_power(self, on: bool) -> None:
-        controller = self._build_connected_controller()
+        controller = self._build_connected_controller(require_light_source=True)
         controller.open()
         try:
             controller.set_lamp_power(on)
@@ -523,7 +574,7 @@ class App(tk.Tk):
         if self._is_lamp_ready_check_bypassed():
             self._refresh_lamp_and_warmup_status()
             return
-        controller = self._build_connected_controller()
+        controller = self._build_connected_controller(require_light_source=True)
         controller.open()
         try:
             self._lamp_is_on = controller.read_lamp_power()
@@ -559,6 +610,59 @@ class App(tk.Tk):
         self.ax_ph.xaxis.set_major_formatter(DateFormatter("%H:%M:%S"))
         self.ax_ph.grid(True, alpha=0.25)
         self.fig.tight_layout()
+
+    def _start_camera_preview(self) -> None:
+        if cv2 is None or Image is None or ImageTk is None:
+            self.camera_status.set("Camera: unavailable (install opencv-python and Pillow)")
+            self.camera_preview.config(text="Camera dependencies are not installed", image="")
+            return
+        capture = cv2.VideoCapture(0)
+        if not capture.isOpened():
+            self.camera_status.set("Camera: no default USB camera detected")
+            self.camera_preview.config(text="No camera signal", image="")
+            capture.release()
+            return
+        self._camera_capture = capture
+        self._camera_running = True
+        self._camera_aspect_ratio = None
+        self.camera_status.set("Camera: live")
+        self._refresh_camera_frame()
+
+    def _refresh_camera_frame(self) -> None:
+        if not self._camera_running or self._camera_capture is None:
+            return
+        ok, frame = self._camera_capture.read()
+        if not ok:
+            self.camera_status.set("Camera: signal lost")
+            self.camera_preview.config(text="No camera signal", image="")
+            self.after(self._CAMERA_REFRESH_MS, self._refresh_camera_frame)
+            return
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(frame_rgb)
+        preview_host = self._camera_preview_host if self._camera_preview_host is not None else self.camera_preview
+        target_width = preview_host.winfo_width()
+        target_height = preview_host.winfo_height()
+        if target_width <= 1 or target_height <= 1:
+            target_width = self._CAMERA_DEFAULT_WIDTH
+            target_height = self._CAMERA_DEFAULT_HEIGHT
+        src_width, src_height = image.size
+        if self._camera_aspect_ratio is None and src_height > 0:
+            self._camera_aspect_ratio = src_width / src_height
+        aspect_ratio = self._camera_aspect_ratio if self._camera_aspect_ratio is not None else (src_width / src_height)
+        target_width = max(1, int(target_height * aspect_ratio))
+        if self._camera_preview_host is not None:
+            self._camera_preview_host.configure(width=target_width)
+        image = image.resize((target_width, target_height), Image.LANCZOS)
+        self._camera_photo = ImageTk.PhotoImage(image=image)
+        self.camera_preview.config(image=self._camera_photo, text="")
+        self.after(self._CAMERA_REFRESH_MS, self._refresh_camera_frame)
+
+    def _stop_camera_preview(self) -> None:
+        self._camera_running = False
+        self._camera_aspect_ratio = None
+        if self._camera_capture is not None:
+            self._camera_capture.release()
+            self._camera_capture = None
 
     def _browse_project_directory(self) -> None:
         path = filedialog.askdirectory(title="Select project directory")
@@ -836,17 +940,24 @@ class App(tk.Tk):
             controller = self._build_controller(meter_port, light_source_port)
             controller.open()
             controller.validate()
-            desired_intensity = self._get_light_intensity_setting()
-            controller.ensure_light_intensity(desired_intensity)
-            self.light_intensity_var.set(str(desired_intensity))
-            self._lamp_is_on = controller.read_lamp_power()
+            if light_source_port is not None:
+                desired_intensity = self._get_light_intensity_setting()
+                controller.ensure_light_intensity(desired_intensity)
+                self.light_intensity_var.set(str(desired_intensity))
+                self._lamp_is_on = controller.read_lamp_power()
+            else:
+                self._lamp_is_on = False
+                self._lamp_turned_on_at = None
             self._connected_meter_port = meter_port
             self._connected_light_source_port = light_source_port
             self._is_connected = True
             self._pre_run_completed = False
             self._pre_run_output_plan = None
             self._stopping_requested = False
-            self.connect_status.set("Connected to pH meter and light source.")
+            if light_source_port is not None:
+                self.connect_status.set("Connected to pH meter and light source.")
+            else:
+                self.connect_status.set("Connected to pH meter (light source not detected). Pre-run available; Run disabled.")
             self._refresh_lamp_and_warmup_status()
         except Exception as exc:
             self._is_connected = False
@@ -915,13 +1026,13 @@ class App(tk.Tk):
         acquisition_active = self.worker is not None
         running = acquisition_active and not self._stopping_requested
         pre_run_active = running and not self._active_run_set_program
-        run_active = running and self._active_run_set_program
+        has_light_source = self._connected_light_source_port is not None
 
         self.connect_btn.config(state=(tk.DISABLED if self._is_connected or acquisition_active else tk.NORMAL))
         self.disconnect_btn.config(state=(tk.NORMAL if self._is_connected else tk.DISABLED))
         can_start_pre_run = self._is_connected and not acquisition_active
-        can_start_run_idle = self._is_connected and not acquisition_active and self._pre_run_completed
-        can_start_run_while_pre_run = pre_run_active
+        can_start_run_idle = self._is_connected and has_light_source and not acquisition_active and self._pre_run_completed
+        can_start_run_while_pre_run = pre_run_active and has_light_source
         can_stop = acquisition_active and not self._stopping_requested
 
         self.start_measure_btn.config(state=(tk.NORMAL if can_start_pre_run else tk.DISABLED))
@@ -931,7 +1042,12 @@ class App(tk.Tk):
         self.stop_btn.config(state=(tk.NORMAL if can_stop else tk.DISABLED))
         lamp_state = (
             tk.NORMAL
-            if (self.app_config.enable_manual_lamp_controls and self._is_connected and not acquisition_active)
+            if (
+                self.app_config.enable_manual_lamp_controls
+                and self._is_connected
+                and has_light_source
+                and not acquisition_active
+            )
             else tk.DISABLED
         )
         self.lamp_on_btn.config(state=lamp_state)
@@ -967,8 +1083,17 @@ class App(tk.Tk):
         if run_set_program and not self._pre_run_completed:
             messagebox.showerror("Cannot start", "Run requires a completed current Pre-run.")
             return
+        if run_set_program and self._connected_light_source_port is None:
+            messagebox.showerror("Cannot start", "Run requires a connected light source.")
+            return
         try:
-            self._ensure_lamp_ready_for_run()
+            if run_set_program:
+                self._ensure_lamp_ready_for_run()
+            elif self._connected_light_source_port is None:
+                messagebox.showwarning(
+                    "Pre-run in meter-only mode",
+                    "Light source is not connected. Pre-run will continue, but Run is unavailable until light source is connected.",
+                )
             if run_set_program and not bypass_unstable_warning and not self._is_ph_stable:
                 proceed = messagebox.askyesno(
                     "pH not stable yet",
@@ -1007,20 +1132,24 @@ class App(tk.Tk):
 
             controller = self._build_connected_controller()
             if not run_set_program:
-                if self._connected_meter_port is None or self._connected_light_source_port is None:
+                if self._connected_meter_port is None:
                     raise RuntimeError("Devices are not connected.")
                 controller.open()
                 try:
-                    final_intensity = controller.ensure_light_intensity(desired_intensity)
-                    self.light_intensity_var.set(str(final_intensity))
                     calibration_history = controller.request_ph_calibration_history()
-                    lamp_on = controller.read_lamp_power()
+                    if self._connected_light_source_port is not None:
+                        final_intensity = controller.ensure_light_intensity(desired_intensity)
+                        self.light_intensity_var.set(str(final_intensity))
+                        lamp_on = controller.read_lamp_power()
+                    else:
+                        final_intensity = desired_intensity
+                        lamp_on = False
                 finally:
                     controller.close()
                 device_settings_payload = {
                     "light_intensity": str(final_intensity),
                     "meter_port": self._connected_meter_port,
-                    "light_source_port": self._connected_light_source_port,
+                    "light_source_port": self._connected_light_source_port or "unavailable",
                     "sampling_interval_s": str(sample_interval),
                     "lamp_on": "true" if lamp_on else "false",
                 }
@@ -1299,6 +1428,7 @@ class App(tk.Tk):
             self._save_last_settings()
         except Exception:
             pass
+        self._stop_camera_preview()
         self._stop_active_acquisition()
         if self._is_connected:
             try:

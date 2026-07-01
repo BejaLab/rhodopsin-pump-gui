@@ -2,3 +2,5 @@ matplotlib
 pyserial
 pyusb
 libusb-package
+opencv-python
+Pillow
